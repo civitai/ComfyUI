@@ -418,6 +418,7 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
             logging.info(job_hint)
 
     while True:
+        flag_completions = []
         try:
             for task in [t for t in running if t.done()]:
                 running.remove(task)
@@ -445,7 +446,7 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
                 changed.clear()
                 continue
 
-            flags = q.get_flags()
+            flags, flag_completions = q.get_flags_with_completion()
             free_memory = flags.get("free_memory", False)
 
             if flags.get("unload_models", free_memory):
@@ -460,7 +461,7 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
 
             if need_gc:
                 current_time = time.perf_counter()
-                if (current_time - last_gc_collect) > gc_collect_interval:
+                if flags or (current_time - last_gc_collect) > gc_collect_interval:
                     gc.collect()
                     comfy.model_management.soft_empty_cache()
                     last_gc_collect = current_time
@@ -470,6 +471,15 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
                     asset_manager.queue_output_scan()
                     asset_manager.resume_background_scan()
                     background_scan_paused = False
+
+            # Cancelling a waiter must not cancel cleanup or another waiter.
+            for completion in flag_completions:
+                if completion.set_running_or_notify_cancel():
+                    completion.set_result(None)
+            flag_completions = []
+            # q.get() returns no prompt while flags are pending, so one may be waiting behind them.
+            if q.get_tasks_remaining() > 0:
+                continue
 
             timeout = 1000.0
             if need_gc:
@@ -481,7 +491,10 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
             changed.clear()
         # BaseException is deliberate. This runs on the worker thread, so Ctrl-C lands in
         # the main thread instead, and resume only flips the seeder's pause state.
-        except BaseException:
+        except BaseException as error:
+            for completion in flag_completions:
+                if completion.set_running_or_notify_cancel():
+                    completion.set_exception(error)
             if background_scan_paused:
                 try:
                     asset_manager.resume_background_scan()

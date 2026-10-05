@@ -1,3 +1,5 @@
+import threading
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -51,8 +53,8 @@ class Queue:
             raise self.completion_error
         self.running = 0
 
-    def get_flags(self):
-        return {}
+    def get_flags_with_completion(self):
+        return {}, []
 
 
 class Server:
@@ -189,3 +191,155 @@ def test_final_executing_event_has_workflow_metadata(monkeypatch):
     with pytest.raises(LoopEscape):
         main.prompt_worker(queue, server, AssetManager())
     assert server.workflow_metadata == {}
+
+
+@pytest.mark.parametrize("failed_stage", [None, "unload", "reset", "gc", "empty_cache"])
+def test_free_completion_follows_all_cleanup(monkeypatch, failed_stage):
+    queue = main.execution.PromptQueue(Mock())
+    completion = queue.set_flags({"unload_models": True, "free_memory": True})
+    queue.put((0, "queued-behind-cleanup", {}, {}, [], {}))
+    events = []
+
+    def stage(name):
+        def run(*args, **kwargs):
+            assert not completion.done()
+            events.append(name)
+            if name == failed_stage:
+                raise RuntimeError(name)
+        return run
+
+    class FreeExecutor(Executor):
+        reset = stage("reset")
+
+    original_get = queue.get
+    calls = 0
+
+    def get(timeout=None):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise LoopEscape()
+        return original_get(timeout=0)
+
+    monkeypatch.setattr(queue, "get", get)
+    monkeypatch.setattr(main.execution, "PromptExecutor", FreeExecutor)
+    monkeypatch.setattr(main.comfy.model_management, "unload_all_models", stage("unload"))
+    monkeypatch.setattr(main.gc, "collect", stage("gc"))
+    monkeypatch.setattr(main.comfy.model_management, "soft_empty_cache", stage("empty_cache"))
+    monkeypatch.setattr(main.hook_breaker_ac10a0, "restore_functions", stage("restore"))
+    # Explicit cleanup must not wait for the periodic ten-second GC interval.
+    monkeypatch.setattr(main.time, "perf_counter", lambda: 1.0)
+
+    if failed_stage:
+        with pytest.raises(RuntimeError, match=f"^{failed_stage}$"):
+            main.prompt_worker(queue, Server(), Mock())
+        with pytest.raises(RuntimeError, match=f"^{failed_stage}$"):
+            completion.result(timeout=0)
+    else:
+        with pytest.raises(LoopEscape):
+            main.prompt_worker(queue, Server(), Mock())
+        assert completion.result(timeout=0) is None
+        assert events == ["unload", "reset", "gc", "empty_cache", "restore"]
+
+
+def test_free_requested_during_prompt_completes_after_execution(monkeypatch):
+    queue = main.execution.PromptQueue(Mock())
+    queue.put((0, "prompt-id", {}, {}, [], {}))
+    completion = None
+    events = []
+
+    class BusyExecutor(Executor):
+        async def execute_async(self, *args, **kwargs):
+            nonlocal completion
+            events.append("execute")
+            if completion is None:
+                completion = queue.set_flags({"free_memory": True})
+                queue.put((0, "queued-behind-cleanup", {}, {}, [], {}))
+                assert not completion.done()
+            events.append("executed")
+            return Run()
+
+        def reset(self):
+            events.append("reset")
+
+    original_get = queue.get
+    calls = 0
+
+    def get(timeout=None):
+        nonlocal calls
+        calls += 1
+        if calls > 3:
+            raise LoopEscape()
+        return original_get(timeout=0)
+
+    monkeypatch.setattr(queue, "get", get)
+    monkeypatch.setattr(main.execution, "PromptExecutor", BusyExecutor)
+    monkeypatch.setattr(main.comfy.model_management, "unload_all_models", lambda: events.append("unload"))
+    monkeypatch.setattr(main.gc, "collect", lambda: events.append("gc"))
+    monkeypatch.setattr(main.comfy.model_management, "soft_empty_cache", lambda: events.append("empty_cache"))
+    monkeypatch.setattr(main.hook_breaker_ac10a0, "restore_functions", lambda: None)
+
+    with pytest.raises(LoopEscape):
+        main.prompt_worker(queue, Server(), Mock())
+    assert events == ["execute", "executed", "unload", "reset", "gc", "empty_cache", "execute", "executed"]
+    assert completion.result(timeout=0) is None
+
+
+def test_free_wakes_an_idle_worker(monkeypatch):
+    queue = main.execution.PromptQueue(Mock())
+    idle = threading.Event()
+    stop = threading.Event()
+    original_get = queue.get
+
+    def get(timeout=None):
+        if stop.is_set():
+            raise LoopEscape()
+        idle.set()
+        return original_get(timeout=0)
+
+    def work():
+        with pytest.raises(LoopEscape):
+            main.prompt_worker(queue, Server(), Mock())
+
+    monkeypatch.setattr(queue, "get", get)
+    monkeypatch.setattr(main.execution, "PromptExecutor", Executor)
+    monkeypatch.setattr(Executor, "reset", lambda self: None, raising=False)
+    monkeypatch.setattr(main.comfy.model_management, "unload_all_models", lambda: None)
+    monkeypatch.setattr(main.comfy.model_management, "soft_empty_cache", lambda: None)
+    worker = threading.Thread(target=work)
+    worker.start()
+    try:
+        assert idle.wait(5)
+        time.sleep(0.2)
+        assert queue.set_flags({"free_memory": True}).result(timeout=5) is None
+    finally:
+        stop.set()
+        queue.on_change()
+        worker.join(5)
+
+
+def test_prompt_behind_a_flag_consumed_by_an_extension_starts_at_once(monkeypatch):
+    queue = main.execution.PromptQueue(Mock())
+    queue.put((0, "prompt-id", {}, {}, [], {}))
+    started = []
+    original_get_flags = queue.get_flags_with_completion
+
+    class BusyExecutor(Executor):
+        async def execute_async(self, prompt, prompt_id, *args, **kwargs):
+            started.append((prompt_id, time.monotonic()))
+            if len(started) == 2:
+                raise LoopEscape()
+            queue.set_flag("extension", True)
+            queue.put((0, "queued-behind-flag", {}, {}, [], {}))
+            return Run()
+
+    def consume_flags():
+        flags, completions = original_get_flags()
+        flags.pop("extension", None)
+        return flags, completions
+
+    monkeypatch.setattr(queue, "get_flags_with_completion", consume_flags)
+    monkeypatch.setattr(main.execution, "PromptExecutor", BusyExecutor)
+    with pytest.raises(LoopEscape):
+        main.prompt_worker(queue, Server(), Mock())
+    assert started[1][1] - started[0][1] < 5
