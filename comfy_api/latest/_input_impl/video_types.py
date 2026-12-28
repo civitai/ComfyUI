@@ -1443,7 +1443,7 @@ class VideoFromList(VideoInput):
                 self.videos.extend(video.videos)
             elif not isinstance(video, VideoFromFile):
                 buffer = io.BytesIO()
-                video.save_to(buffer, format=VideoContainer.MKV, codec=codec)
+                video.save_to(buffer, format=VideoContainer.MKV if codec == VideoCodec.PRORES else VideoContainer.MP4, codec=codec)
                 self.videos.append(VideoFromFile(buffer))
             else:
                 self.videos.append(video)
@@ -1542,6 +1542,7 @@ class VideoFromList(VideoInput):
         audio_pts = 0
         signature = None
         video_offset = Fraction()
+        reorder_delay = Fraction()
 
         def mux_audio_frames(frames, end_pts):
             nonlocal audio_pts
@@ -1703,10 +1704,14 @@ class VideoFromList(VideoInput):
                         time_base = packet.time_base
                         if origin is None:
                             origin = Fraction(packet.pts if packet.pts is not None else packet.dts) * time_base
+                            delay = origin - Fraction(packet.dts) * time_base
+                            reorder_delay = max(reorder_delay, delay)
+                            # A clip of a frame or two has no reordering delay, its decode times would leave a gap.
+                            dts_offset = video_offset - origin - (reorder_delay - delay)
                         if packet.pts is not None:
                             packet.pts = int((Fraction(packet.pts) * time_base - origin + video_offset) / time_base)
                             video_end = max(video_end, Fraction(packet.pts + (packet.duration or 0)) * time_base)
-                        packet.dts = int((Fraction(packet.dts) * time_base - origin + video_offset) / time_base)
+                        packet.dts = int((Fraction(packet.dts) * time_base + dts_offset) / time_base)
                         packet.stream = output_video
                         for packet in filter_hevc_packet(hevc_filter, packet) if hevc_filter else (packet,):
                             packet.stream = output_video
