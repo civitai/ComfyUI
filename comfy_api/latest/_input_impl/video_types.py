@@ -236,6 +236,8 @@ def frame_store() -> "HostFrames | FrameChunks":
 
 def frames_to_tensor(frames, store: "HostFrames | FrameChunks") -> torch.Tensor:
     for frame in frames:
+        # The cache is otherwise only evicted between nodes, too late for a long video.
+        comfy.memory_management.extra_ram_release(comfy.memory_management.RAM_CACHE_HEADROOM)
         store.append(frame)
     if isinstance(store, HostFrames):
         return store.tensor() if store.count > 0 else torch.zeros(0, 0, 0, 3)
