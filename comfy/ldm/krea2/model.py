@@ -184,8 +184,11 @@ class SingleStreamBlock(nn.Module):
         self.mlp = SwiGLU(features, multiplier, bias, device=device, dtype=dtype, operations=operations)
 
     def forward(self, x, vec, freqs, mask=None, timestep_zero_index=None, transformer_options={}, compute_dtype=None):
+        # Custom nodes with their own block loop pass only the FP32 residual; vec keeps the model dtype.
         if compute_dtype is None:
-            compute_dtype = x.dtype
+            compute_dtype = vec.dtype
+        if mask is not None and mask.is_floating_point():
+            mask = mask.to(compute_dtype)
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
         if timestep_zero_index is not None:
             bs = x.shape[0]
