@@ -76,3 +76,10 @@ def test_clip_tokenizer():
     assert clip("X\u1c89.")["input_ids"] == [49406, 87, 157, 110, 488, 269, 49407]
     assert clip("A\ua7dd.\U0001df40")["input_ids"] == [49406, 320, 166, 253, 251, 13, 6874, 121, 478, 49407]
     assert clip("\x0001\ua7dd")["input_ids"] == [49406, 444, 271, 272, 166, 253, 507, 49407]
+
+
+def test_batch_call_matches_single_calls():
+    clip = tokenizer.CLIPTokenizer.from_pretrained(ENCODERS.parent / "sd1_tokenizer")
+    texts = ["a red fox", "(snow:1.2), forest"]
+    batch = clip(texts, truncation=False, add_special_tokens=False)["input_ids"]
+    assert batch == [clip(text, add_special_tokens=False)["input_ids"] for text in texts]

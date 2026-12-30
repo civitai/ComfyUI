@@ -45,7 +45,10 @@ class FastTokenizer:
                 result.add_tokens([AddedToken(pad, special=True)])
         return result
 
-    def __call__(self, text, add_special_tokens=True):
+    def __call__(self, text, add_special_tokens=True, truncation=False):
+        # Custom nodes call this like a transformers tokenizer: with truncation=False and a list of texts.
+        if isinstance(text, (list, tuple)):
+            return {"input_ids": [self(t, add_special_tokens)["input_ids"] for t in text]}
         return {"input_ids": self.tokenizer.encode(text, add_special_tokens=add_special_tokens).ids}
 
     def encode(self, text, add_special_tokens=True, split_special_tokens=False):

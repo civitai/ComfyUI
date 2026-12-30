@@ -143,6 +143,10 @@ except:
 if args.cpu:
     cpu_state = CPUState.CPU
 
+# DirectML support is gone, but custom nodes still ask.
+def is_directml_enabled():
+    return False
+
 def is_intel_xpu():
     global cpu_state
     global xpu_available
